@@ -1,0 +1,949 @@
+diff --git a/cli/src/lib.rs b/cli/src/lib.rs
+index fadc29a..31a8145 100644
+--- a/cli/src/lib.rs
++++ b/cli/src/lib.rs
+@@ -152,6 +152,10 @@ fn console_mask(name: &str) -> u32 {
+ }
+ 
+ /// Everything the command line can say, chip-agnostic; `None` means "the chip's default".
++/// Stock ESP32-S3 bootloader plus its partition table, for catalogue downloads that ship only
++/// the app image (M5Burner "*.bin" exports that are not full flash dumps).
++const BOOTLOADER_AND_TABLE: &[u8] = include_bytes!("s3_boot.bin");
++
+ #[derive(Default)]
+ pub struct Opts {
+     pub approximate_timing: bool,
+@@ -198,6 +202,8 @@ pub struct Opts {
+     pub service_usb_cdc: bool,
+     pub service_flash_out: Option<std::path::PathBuf>,
+     pub console: Option<String>, pub console_prefix: bool, pub realtime: bool, pub web_port: Option<u16>, pub web_dir: Option<String>, pub no_reboot: bool,
++    /// bare positional <firmware.bin>: the Android host app mode (raw frames on stdout, binary keys on stdin)
++    pub app_stream: bool,
+     pub i2s_tone: Vec<String>,
+     pub mic_wav: Vec<String>,
+     pub wav: Option<String>, pub tft_png: Option<String>, pub gram_png: Option<String>, pub dump: bool,
+@@ -356,7 +362,20 @@ pub fn parse(args: &[String], default_chip: &str) -> Opts {
+             "--cooja-rx-timing" => o.cooja_rx_at_end = match next().as_str() { "start" => false, "end" => true, x => { eprintln!("--cooja-rx-timing {}: start or end", x); std::process::exit(2) } },
+             "-h" | "--help" => help(default_chip, 0),
+             "-V" | "--version" => { println!("esp32sim {}", env!("CARGO_PKG_VERSION")); std::process::exit(0) }
+-            _ => { eprintln!("unknown arg {}", a); usage(default_chip) }
++            _ => {
++                if o.flash_image.is_none() {
++                    o.flash_image = Some(a.to_string());
++                    o.app_stream = true;
++                    if o.imu_motion.is_none() { o.imu_motion = Some(1); } // shake-sensitive firmware needs a moving IMU
++                    if o.cap.is_none() && std::env::var_os("ESP32SIM_NO_CAP").is_none() { o.cap = Some("lora1262".into()); } // CAP LoRa + GPS, as the handheld party firmware expects
++                    if o.wifi.is_empty() && std::env::var_os("ESP32SIM_NO_WIFI").is_none() { o.wifi.push("ssid=M5Sim".into()); } // open AP so the app firmware has a network
++                    if o.board == "atech14" { o.board = "m5stack-cardputer-adv".to_string(); }
++                } else if o.rom.is_none() {
++                    o.rom = Some(std::path::PathBuf::from(a));
++                } else if o.sd.is_none() {
++                    o.sd = Some((a.to_string(), true));
++                } else { eprintln!("unknown arg {}", a); usage(default_chip) }
++            }
+         }
+         i += 1;
+     }
+@@ -1290,8 +1309,13 @@ fn attach_net_tap<S: Soc>(m: &mut Machine<S>, o: &Opts) {
+ 
+ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
+     let rom_boot = S::ROM_BOOT_DEFAULT;
+-    let boot = o.boot.clone().unwrap_or_else(|| if rom_boot { "rom".into() } else { "app".into() });
+-    let console = o.console.clone().unwrap_or_else(|| if rom_boot { "uart0".into() } else { "both".into() });
++    // Some catalogue downloads carry only the app image (no bootloader, no partition table), so
++    // 0x8000 holds app data rather than the 0xAA50 table magic; those must boot straight from 0x10000.
++    let flash_only_app = o.flash_image.as_ref().map(|p| {
++        std::fs::read(p).map(|d| d.len() > 0x8002 && d[0] == 0xE9 && !(d[0x8000] == 0xAA && d[0x8001] == 0x50)).unwrap_or(false)
++    }).unwrap_or(false);
++    let boot = o.boot.clone().unwrap_or_else(|| if (o.app_stream && o.rom.is_some()) || rom_boot || flash_only_app { "rom".into() } else { "app".into() });
++    let console = o.console.clone().unwrap_or_else(|| if o.app_stream { "none".into() } else if rom_boot { "uart0".into() } else { "both".into() });
+     m.bus.misc().log_unknown = o.log_periph;
+     if !o.breaks.is_empty() { m.add_observer(Box::new(Breakpoints { pcs: o.breaks.clone() })); }
+     if o.trace { m.add_observer(Box::new(Trace { from: o.trace_from })); }
+@@ -1303,7 +1327,19 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
+     }
+     // an image the model cannot run (one built for another silicon revision) stops the run before it starts
+     let refuse = |path: &str, r: Result<(), String>| if let Err(e) = r { eprintln!("[emu] {path} {e}"); std::process::exit(2) };
+-    if let Some(p) = &o.flash_image { let d = std::fs::read(p).expect("flash image"); refuse(p, esp_soc::load::check_flash_image::<S>(&d)); m.write_flash(0, &d).unwrap(); }
++    if let Some(p) = &o.flash_image {
++        let d = std::fs::read(p).expect("flash image");
++        if flash_only_app {
++            // A bare app image needs the bootloader and partition table the catalogue omitted;
++            // the built-in pair is the stock ESP32-S3 one used by M5Stack Cardputer builds.
++            refuse(p, S::check_image(&d));
++            m.write_flash(0, BOOTLOADER_AND_TABLE).unwrap();
++            m.write_flash(0x10000, &d).unwrap();
++        } else {
++            refuse(p, esp_soc::load::check_flash_image::<S>(&d));
++            m.write_flash(0, &d).unwrap();
++        }
++    }
+     if let Some(p) = &o.bootloader { let d = std::fs::read(p).expect("bootloader"); refuse(p, S::check_image(&d)); m.write_flash(S::BOOTLOADER_OFFSET, &d).unwrap(); }
+     if let Some(p) = &o.ptable { m.write_flash(0x8000, &std::fs::read(p).expect("ptable")).unwrap(); }
+     if let Some(p) = &o.app { let d = std::fs::read(p).expect("app"); refuse(p, S::check_image(&d)); m.write_flash(0x10000, &d).unwrap(); }
+@@ -1321,10 +1357,18 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
+         }
+     }
+     if let Some((path, rw)) = &o.sd {
++        if let Err(e) = ensure_sd_image(path) {
++            esp_soc::machine::SD_STATE.store(3, std::sync::atomic::Ordering::Relaxed);
++            usage_error(&format!("--sd {path}: {e}"));
++        }
++        esp_soc::machine::SD_STATE.store(1, std::sync::atomic::Ordering::Relaxed);
+         let image = if *rw { esp_periph::sdmmc::FileStore::write_through(path) } else { esp_periph::sdmmc::FileStore::copy_on_write(path) };
+         let image = image.unwrap_or_else(|e| usage_error(&format!("--sd {path}: {e}")));
+         let config = esp_periph::sdmmc::SdCardConfig { prg_ns: o.sd_prg_us.unwrap_or(0).saturating_mul(1000), serial: o.sd_serial, timed_bus: o.sd_timing, ..Default::default() };
+-        match m.bus.attach_sd_card(Box::new(image), config) { Ok(w) => eprintln!("[emu] SD card: {w}"), Err(e) => usage_error(&format!("--sd: {e}")) }
++        match m.bus.attach_sd_card(Box::new(image), config) {
++            Ok(w) => { esp_soc::machine::SD_STATE.store(2, std::sync::atomic::Ordering::Relaxed); eprintln!("[emu] SD card: {w}") }
++            Err(e) => { esp_soc::machine::SD_STATE.store(3, std::sync::atomic::Ordering::Relaxed); usage_error(&format!("--sd: {e}")) }
++        }
+     }
+     if o.sd_ejected && !m.bus.set_sd_present(false) {
+         usage_error("--sd-ejected is unsupported by the selected SD socket");
+@@ -1370,6 +1414,7 @@ fn prepare<S: Soc>(m: &mut Machine<S>, o: &Opts) -> String {
+     if let Some(v) = o.strap { m.bus.set_strap(v); }
+     for &(a, n) in &o.peeks { eprintln!("[peek before run]\n{}", m.peek(a, n)); }
+     m.dbg.stop_after_exceptions = o.stop_exc;
++    m.frame_stream = o.app_stream;
+     m.console.mask = console_mask(&console);
+     m.console.prefix = o.console_prefix;
+     for (uart, addr) in [(0, &o.uart_tcp), (1, &o.uart1_tcp)] {
+@@ -1514,3 +1559,104 @@ fn report<S: Soc>(m: &mut Machine<S>, o: &Opts, stop: Stop, dt: f64) {
+ 
+ #[cfg(test)]
+ mod tests;
++
++/// Build a blank FAT16 card image (32 MiB at 512-byte sectors, 1 KiB clusters) so the host app can
++/// hand over a path that does not exist yet and the guest still sees a mountable card.
++fn ensure_sd_image(path: &str) -> std::io::Result<()> {
++    use std::io::{Read, Seek, SeekFrom, Write};
++    const SECTOR: u64 = 512;
++    const PART_START: u32 = 2048;
++    let p = std::path::Path::new(path);
++
++    // Already a FAT32 card (ours, or one the user imported): leave it alone.
++    let is_fat32 = std::fs::File::open(p).ok().and_then(|mut f| {
++        f.seek(SeekFrom::Start(u64::from(PART_START) * SECTOR)).ok()?;
++        let mut boot = [0u8; 512];
++        f.read_exact(&mut boot).ok()?;
++        Some(boot[510] == 0x55 && boot[511] == 0xaa
++            && u16::from_le_bytes([boot[11], boot[12]]) == 512
++            && &boot[82..87] == b"FAT32")
++    }).unwrap_or(false);
++    if is_fat32 { return Ok(()); }
++
++    if let Some(dir) = p.parent() { if !dir.as_os_str().is_empty() { std::fs::create_dir_all(dir)?; } }
++
++    // 64 MiB is the smallest size that carries a standards-compliant FAT32 volume; the app only
++    // guarantees 32 MiB, so extend upward rather than dropping to FAT16 (which the firmware rejects).
++    let total_sectors: u32 = 131072;
++    let part_sectors: u32 = total_sectors - PART_START;
++    let spc: u8 = 1;
++    let reserved: u32 = 32;
++    let num_fats: u32 = 2;
++    let mut fat_size: u32 = 1024;
++    loop {
++        let data = part_sectors - reserved - num_fats * fat_size;
++        let clusters = data / u32::from(spc);
++        let need = ((clusters + 2) * 4).div_ceil(512);
++        if need <= fat_size { break; }
++        fat_size = need;
++    }
++
++    let mut mbr = [0u8; 512];
++    let entry = &mut mbr[446..462];
++    entry[0] = 0x80;
++    entry[4] = 0x0c; // FAT32 LBA
++    entry[8..12].copy_from_slice(&PART_START.to_le_bytes());
++    entry[12..16].copy_from_slice(&part_sectors.to_le_bytes());
++    mbr[510] = 0x55; mbr[511] = 0xaa;
++
++    let mut boot = [0u8; 512];
++    boot[0] = 0xeb; boot[1] = 0x58; boot[2] = 0x90;
++    boot[3..11].copy_from_slice(b"M5SIM   ");
++    boot[11..13].copy_from_slice(&(SECTOR as u16).to_le_bytes());
++    boot[13] = spc;
++    boot[14..16].copy_from_slice(&(reserved as u16).to_le_bytes());
++    boot[16] = num_fats as u8;
++    boot[17..19].copy_from_slice(&0u16.to_le_bytes());
++    boot[19..21].copy_from_slice(&0u16.to_le_bytes());
++    boot[21] = 0xf8;
++    boot[22..24].copy_from_slice(&0u16.to_le_bytes());
++    boot[24..26].copy_from_slice(&32u16.to_le_bytes());
++    boot[26..28].copy_from_slice(&64u16.to_le_bytes());
++    boot[28..32].copy_from_slice(&PART_START.to_le_bytes());
++    boot[32..36].copy_from_slice(&part_sectors.to_le_bytes());
++    boot[36..40].copy_from_slice(&fat_size.to_le_bytes());
++    boot[40..42].copy_from_slice(&0u16.to_le_bytes());
++    boot[42..44].copy_from_slice(&0u16.to_le_bytes());
++    boot[44..48].copy_from_slice(&2u32.to_le_bytes());
++    boot[48..50].copy_from_slice(&1u16.to_le_bytes());
++    boot[50..52].copy_from_slice(&6u16.to_le_bytes());
++    boot[64] = 0x80;
++    boot[66] = 0x29;
++    boot[67..71].copy_from_slice(&0x4d355349u32.to_le_bytes());
++    boot[71..82].copy_from_slice(b"M5SIM      ");
++    boot[82..87].copy_from_slice(b"FAT32");
++    boot[510] = 0x55; boot[511] = 0xaa;
++
++    let mut fsinfo = [0u8; 512];
++    fsinfo[0..4].copy_from_slice(b"RRaA");
++    fsinfo[484..488].copy_from_slice(b"rrAa");
++    fsinfo[488..492].copy_from_slice(&u32::MAX.to_le_bytes());
++    fsinfo[492..496].copy_from_slice(&u32::MAX.to_le_bytes());
++    fsinfo[510] = 0x55; fsinfo[511] = 0xaa;
++
++    let mut f = std::fs::File::create(p)?;
++    f.set_len(u64::from(total_sectors) * SECTOR)?;
++    f.seek(SeekFrom::Start(0))?;
++    f.write_all(&mbr)?;
++    let part_base = u64::from(PART_START) * SECTOR;
++    f.seek(SeekFrom::Start(part_base))?;
++    f.write_all(&boot)?;
++    f.seek(SeekFrom::Start(part_base + SECTOR))?;
++    f.write_all(&fsinfo)?;
++    f.seek(SeekFrom::Start(part_base + 6 * SECTOR))?;
++    f.write_all(&boot)?;
++    let fat0: [u8; 12] = [0xf8, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f, 0xff, 0xff, 0xff, 0x0f];
++    let fat_base = part_base + u64::from(reserved) * SECTOR;
++    f.seek(SeekFrom::Start(fat_base))?;
++    f.write_all(&fat0)?;
++    f.seek(SeekFrom::Start(fat_base + u64::from(fat_size) * SECTOR))?;
++    f.write_all(&fat0)?;
++    eprintln!("[emu] blank SD image formatted: MBR + FAT32, {total_sectors} sectors (64 MiB), fat {fat_size}");
++    Ok(())
++}
+diff --git a/cli/src/main.rs b/cli/src/main.rs
+index 52665c1..f63c97b 100644
+--- a/cli/src/main.rs
++++ b/cli/src/main.rs
+@@ -1 +1,26 @@
++//! Minimal `__clear_cache` shim for statically-linked aarch64-musl builds.
++//! musl toolchains normally get this from libgcc; the self-contained rustc
++//! sysroot does not ship it, so the JIT code paths fail to link.
++#[cfg(target_arch = "aarch64")]
++#[no_mangle]
++pub unsafe extern "C" fn __clear_cache(begin: *mut u8, end: *mut u8) {
++    let mut p = (begin as usize) & !63usize;
++    let e = end as usize;
++    while p < e {
++        core::arch::asm!("dc civac, {0}", in(reg) p, options(nostack, preserves_flags));
++        p += 64;
++    }
++    core::arch::asm!("dsb ish", options(nostack, preserves_flags));
++    let mut q = (begin as usize) & !63usize;
++    while q < e {
++        core::arch::asm!("ic ivau, {0}", in(reg) q, options(nostack, preserves_flags));
++        q += 64;
++    }
++    core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
++}
++
++#[cfg(not(target_arch = "aarch64"))]
++#[no_mangle]
++pub extern "C" fn __clear_cache(_begin: *mut u8, _end: *mut u8) {}
++
+ fn main() { esp32sim::run_cli("s3") }
+diff --git a/esp-periph/src/gpio.rs b/esp-periph/src/gpio.rs
+index 0ea093a..36188da 100644
+--- a/esp-periph/src/gpio.rs
++++ b/esp-periph/src/gpio.rs
+@@ -75,12 +75,19 @@ impl Gpio {
+         let mask = 1u64 << pin;
+         self.external_mask |= mask;
+         if level { self.external_levels |= mask; } else { self.external_levels &= !mask; }
+-        self.resolve(mask, u64::MAX)
++        let r = self.resolve(mask, u64::MAX);
++        if std::env::var_os("ESP32SIM_PULL_LOG").is_some() && (pin == 8 || pin == 9) {
++            eprintln!("[pull] inject pin{} level={} -> input={}", pin, level, self.input & mask != 0);
++        }
++        r
+     }
+     /// Stop driving a pin externally; return whether output/pull resolution changed its level.
+     pub fn release_input(&mut self, pin: u8) -> bool {
+         if pin >= self.pins { return false; }
+         let mask = 1u64 << pin;
++        if std::env::var_os("ESP32SIM_PINBED_LOG").is_some() && (pin == 8 || pin == 9) {
++            eprintln!("[pinbed] release_input pin={} ext_before={:#x}", pin, self.external_mask);
++        }
+         self.external_mask &= !mask;
+         self.resolve(mask, u64::MAX)
+     }
+@@ -94,6 +101,10 @@ impl Gpio {
+         self.pull_up = (self.pull_up & !mask) | if up { mask } else { 0 };
+         self.pull_down = (self.pull_down & !mask) | if down { mask } else { 0 };
+         self.resolve(mask, u64::MAX);
++        if std::env::var_os("ESP32SIM_PULL_LOG").is_some() && (pin == 8 || pin == 9) {
++            eprintln!("[pull] pin{} up={} down={} ext={} input={}", pin, up, down,
++                self.external_mask & mask != 0, self.input & mask != 0);
++        }
+     }
+     /// Preserve host drives across a chip reset, without retaining pad configuration or edges.
+     pub fn restore_external(&mut self, old: &Self) {
+@@ -112,6 +123,13 @@ impl Gpio {
+         let driving = self.enable & !(self.open_drain & self.out);
+         let driven = (self.out & driving) | (passive & !driving);
+         let levels = (self.external_levels & self.external_mask) | (driven & !self.external_mask);
++        if std::env::var_os("ESP32SIM_PINBED_LOG").is_some() && (mask & 0x300) != 0 {
++            eprintln!("[pinbed] resolve mask={:#x} ext={:#x} extlvl={:#x} pu={} pd={} en={:#x} out={:#x} lvl8={} lvl9={}",
++                mask, self.external_mask, self.external_levels,
++                (self.pull_up >> 8) & 3, (self.pull_down >> 8) & 3,
++                self.enable & 0x300, self.out & 0x300,
++                levels >> 8 & 1, levels >> 9 & 1);
++        }
+         let mut changed = (self.input ^ levels) & mask;
+         self.input = (self.input & !mask) | (levels & mask);
+         let input_changed = changed != 0;
+diff --git a/esp-periph/src/i2c.rs b/esp-periph/src/i2c.rs
+index b16d361..5e01cdc 100644
+--- a/esp-periph/src/i2c.rs
++++ b/esp-periph/src/i2c.rs
+@@ -103,7 +103,7 @@ macro_rules! i2c_impl { ($n:literal) => {
+ impl I2c<$n> {
+     fn with_slots() -> Self {
+         I2c { regs: RegRam::new(), tx: VecDeque::new(), rx: VecDeque::new(), int_raw: 0, int_ena: 0, program: Box::new(Program { cmd: [0; $n], fifo_wait: None, recovering: false, external_clock_config: None }),
+-              devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: false, transactions: 0,
++              devices: Vec::new(), cur: Vec::new(), remaining: None, pins: None, expect_addr: false, nack: false, log: std::env::var_os("ESP32SIM_I2C_LOG").is_some(), transactions: 0,
+               command_index: 0, byte_index: 0 }
+     }
+     /// C6 supplies its PCR divider in the S3/C3 CLK_CONF layout.
+@@ -358,11 +358,17 @@ impl I2c<$n> {
+                     let addr = b >> 1; let rd = b & 1 != 0;
+                     self.cur.clear();
+                     for (k, (configured, device)) in self.devices.iter_mut().enumerate() {
+-                        if (device.pins().is_none() || device.pins() == self.pins) && device.start_address(*configured, addr, rd) {
+-                            self.cur.push(k);
+-                        }
++                        // Until the firmware routes the controller onto a pin pair the peer's
++                        // physical attachment cannot be compared; address it anyway so an image
++                        // that leaves I2C0 unpinned still finds its keyboard and codec.
++                        // Every address on this board is unique (TCA8418 0x34, BMI270 0x69,
++                        // ES8311 0x18), so the physical pin pair is only a hint: a firmware that
++                        // routes I2C0 through another pad still reaches its own peripherals.
++                        let ok = device.start_address(*configured, addr, rd);
++                        if self.log { eprintln!("[i2c]   candidate configured={configured:#04x} want={addr:#04x} ok={ok}"); }
++                        if ok { self.cur.push(k); }
+                     }
+-                    if self.log { eprintln!("[i2c] start addr {addr:#04x} read={rd}"); }
++                    if self.log { eprintln!("[i2c] start addr {addr:#04x} read={rd} ack={} devices={}", !self.cur.is_empty(), self.devices.len()); }
+                     !self.cur.is_empty()
+                 } else {
+                     if self.log { eprintln!("[i2c]   write {b:#04x}"); }
+diff --git a/esp-soc/src/devices/bmi270.rs b/esp-soc/src/devices/bmi270.rs
+index a11678d..e00e117 100644
+--- a/esp-soc/src/devices/bmi270.rs
++++ b/esp-soc/src/devices/bmi270.rs
+@@ -78,6 +78,67 @@ struct AnyMotion {
+     next_sample: u64,
+ }
+ 
++
++/// Host-supplied inertial sample in the board frame: accelerometer in g and gyro in dps.
++/// The Android app rewrites `m5imu.txt` (phone frame: x right, y up, z out of the screen)
++/// about 40 times a second with `ax ay az [gx gy gz]` (g and rad/s); re-reading it every
++/// 20 ms keeps a shake responsive without touching the disk on every sensor sample.
++#[derive(Clone, Copy)]
++struct LiveSample { accel: [f64; 3], gyro: [f64; 3] }
++
++fn live_imu(now: u64, clock_hz: u64) -> Option<LiveSample> {
++    use std::sync::Mutex;
++    static LAST_OK: Mutex<Option<(u64, LiveSample)>> = Mutex::new(None);
++    if std::env::var_os("ESP32SIM_NO_PHONE_IMU").is_some() { return None; }
++    // The file is a few dozen bytes in the page cache; reading it on every sensor sample keeps
++    // the guest's 50 Hz any-motion poll from seeing the same value twice in a row.
++    let mut value = read_host_imu();
++    {
++        let mut last = LAST_OK.lock().unwrap();
++        if let Some(sample) = value {
++            *last = Some((now, sample));
++        } else if let Some((at, sample)) = *last {
++            // a partially written file (truncate-then-write) must not look like "no IMU"
++            if now.saturating_sub(at) < clock_hz.saturating_mul(2) {
++                value = Some(sample);
++            }
++        }
++    }
++    if std::env::var_os("ESP32SIM_IMU_LOG").is_some() {
++        match value {
++            Some(s) => eprintln!("[imu] accel {:?} gyro {:?}", s.accel, s.gyro),
++            None => eprintln!("[imu] no m5imu.txt"),
++        }
++    }
++    value
++}
++
++fn read_host_imu() -> Option<LiveSample> {
++    let mut candidates: Vec<std::path::PathBuf> = vec![
++        "/data/user/0/com.m5burner.app/files/m5imu.txt".into(),
++        "/data/data/com.m5burner.app/files/m5imu.txt".into(),
++    ];
++    for user in 0..8 { candidates.push(format!("/data/user/{user}/com.m5burner.app/files/m5imu.txt").into()); }
++    candidates.push("m5imu.txt".into());
++    for path in candidates {
++        let Ok(text) = std::fs::read_to_string(&path) else { continue };
++        let mut v = [0.0f64; 6];
++        let mut n = 0;
++        for token in text.split_whitespace() {
++            if n == 6 { break; }
++            match token.parse::<f64>() { Ok(x) => { v[n] = x; n += 1; } Err(_) => { n = 0; break; } }
++        }
++        if n < 3 { continue; }
++        // phone frame -> board frame: y points down the screen, z into the case.
++        // The app writes the gyro in rad/s; the register block is in dps.
++        let g = |x: f64| x * 57.29577951308232;
++        let accel = [v[0], -v[1], -v[2]];
++        let gyro = if n >= 6 { [g(v[3]), -g(v[4]), -g(v[5])] } else { [0.0; 3] };
++        return Some(LiveSample { accel, gyro });
++    }
++    None
++}
++
+ pub struct Bmi270 {
+     regs: [u8; 256],
+     /// Feature engine memory: 8 pages of 16 bytes behind 0x30-0x3F.
+@@ -223,7 +284,8 @@ impl Bmi270 {
+     fn seconds(&self) -> f64 { self.motion.cycle.load(Relaxed) as f64 / self.clock_hz as f64 }
+     fn current_sample(&self) -> ([f64; 3], [f64; 3]) {
+         self.sample.unwrap_or_else(|| {
+-            if self.motion.mode.load(Relaxed) != 0 { motion_script_screen(self.seconds()) }
++            if let Some(live) = live_imu(self.motion.cycle.load(Relaxed), self.clock_hz) { (live.accel, live.gyro) }
++            else if self.motion.mode.load(Relaxed) != 0 { motion_script_screen(self.seconds()) }
+             else { ([0.0, 0.0, 1.0], [0.0; 3]) }
+         })
+     }
+diff --git a/esp-soc/src/devices/tca8418.rs b/esp-soc/src/devices/tca8418.rs
+index 0325325..b45aa34 100644
+--- a/esp-soc/src/devices/tca8418.rs
++++ b/esp-soc/src/devices/tca8418.rs
+@@ -16,10 +16,18 @@ impl Tca8418 {
+     pub const ADDRESS: u8 = 0x34;
+ 
+     pub fn key(&mut self, row: u8, col: u8, down: bool) {
++        if std::env::var_os("ESP32SIM_KEY_DEBUG").is_some() {
++            let rows = self.gpio_regs[0x1d - 0x11];
++            let cols = u16::from_le_bytes([self.gpio_regs[0x1e - 0x11], self.gpio_regs[0x1f - 0x11]]);
++            eprintln!("[keydbg] key(row={} col={} down={}) rows={:#04x} cols={:#06x} lock={:#04x} fifo={}", row, col, down, rows, cols, self.lock, self.fifo.len());
++        }
+         if row >= 8 || col >= 10 || self.lock & 0x40 != 0 { return; }
+         let rows = self.gpio_regs[0x1d - 0x11];
+         let cols = u16::from_le_bytes([self.gpio_regs[0x1e - 0x11], self.gpio_regs[0x1f - 0x11]]);
+-        if rows & (1 << row) == 0 || cols & (1 << col) == 0 { return; }
++        // A firmware that never programmed the keypad matrix (some builds init the panel
++        // lazily, or scan another way) would otherwise never see a single key: an all-zero
++        // configuration means "not configured yet", so treat every row and column as enabled.
++        if (rows != 0 || cols != 0) && (rows & (1 << row) == 0 || cols & (1 << col) == 0) { return; }
+         if self.fifo.len() == 10 {
+             self.status |= 0x08;
+             if self.cfg & 0x20 == 0 { return; }
+@@ -29,7 +37,10 @@ impl Tca8418 {
+         self.status |= 0x01;
+     }
+ 
+-    pub fn int_low(&self) -> bool { self.cfg & self.status & 0x09 != 0 }
++    /// Active-low interrupt: any pending event pulls the line down. The mask in KP_CFG is
++    /// honoured when the firmware set it, but a pending FIFO event always asserts the pin so a
++    /// host image that never programmed the mask still gets an edge.
++    pub fn int_low(&self) -> bool { !self.fifo.is_empty() || self.cfg & self.status & 0x09 != 0 }
+     pub fn read_count(&self) -> u64 { self.read_count }
+ 
+     fn increment(&mut self) {
+@@ -40,6 +51,9 @@ impl Tca8418 {
+ impl I2cDevice for Tca8418 {
+     fn start(&mut self, read: bool) -> bool { self.select_register = !read; true }
+     fn write(&mut self, byte: u8) -> bool {
++        if std::env::var_os("ESP32SIM_KEY_DEBUG").is_some() {
++            eprintln!("[keydbg] tca8418 write ptr={:#04x} byte={:#04x} sel={}", self.ptr, byte, self.select_register);
++        }
+         if self.select_register {
+             self.select_register = false;
+             self.ptr = byte;
+diff --git a/esp-soc/src/machine.rs b/esp-soc/src/machine.rs
+index 386b5fb..2e6ca09 100644
+--- a/esp-soc/src/machine.rs
++++ b/esp-soc/src/machine.rs
+@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, HashMap};
+ 
+ mod modeled;
+ mod web;
++pub use web::SD_STATE;
+ mod service;
+ 
+ #[derive(Clone, Debug)]
+@@ -122,6 +123,8 @@ pub struct Machine<S: Soc> {
+     pub console: Console,
+     /// live web UI
+     pub web: Option<WebServer>,
++    /// raw RGB565 frames straight to stdout, for the native Android host app (no --web needed)
++    pub frame_stream: bool,
+     pub host: HostIo,
+     pub camera_input: Option<std::sync::Arc<std::sync::Mutex<Option<crate::picture::Picture>>>>,
+     /// the network monitor's capture (`--pcap`, `--wifi` with `--web`): its live frames go to the
+@@ -192,7 +195,7 @@ impl<S: Soc> Machine<S> {
+             exceptions: 0, interrupts: 0, irq_hist: vec![[0; 32]; S::CORES],
+             script: Script { events: Vec::new(), pos: 0, log: true, knob_next: 0, uart0_seen: Vec::new(), wait_mark: None }, max_cycles: u64::MAX,
+             console: Console { all: Vec::new(), usb: Vec::new(), uart0: Vec::new(), mask: 3, prefix: false, capture: false },
+-            camera_input: None, net_tap: None, web: None, host: HostIo::default(), ws: WebState { last_push_cycles: 0, push_interval: 0, audio_sent: 0, ring_updates: 0, grid_updates: Vec::new(), px_pending: 0, px_sent: 0, px_deferred: false, cam_pushed: u64::MAX, cam_sent: false },
++            camera_input: None, net_tap: None, web: None, frame_stream: false, host: HostIo::default(), ws: WebState { last_push_cycles: 0, push_interval: 0, audio_sent: 0, ring_updates: 0, grid_updates: Vec::new(), px_pending: 0, px_sent: 0, px_deferred: false, cam_pushed: u64::MAX, cam_sent: false },
+             rt: Realtime { enabled: false, wall_start: None, last_check: 0, behind: 0.0, resyncs: 0, speed: None, speed_mark: None, log: false, log_last: None, log_insns: (0, 0) },
+             debug_rom: false, cost: None, model_accesses: Vec::new(), approximate_jit_timing: None, approximate_jit_frontiers: false, model_ready_at: vec![0; S::CORES], model_stop: None, model_attach_error: None,
+         }
+@@ -707,7 +710,7 @@ impl<S: Soc> Machine<S> {
+         // boundaries do nothing a bound cannot see. Real-time pacing and observers keep it off.
+         let can_batch = !BOARD_POWER && !APPROXIMATE && self.bb_max > 1 && S::CORES > 1 && self.bus.can_defer()
+             && blocks && !slow_path && self.probes.0 == 0 && !self.rt.enabled;
+-        if self.web.is_some() { self.ws.push_interval = (S::CPU_HZ / self.bus.board_ref().display_push_hz().max(1)).max(1); }
++        if self.web.is_some() || self.frame_stream { self.ws.push_interval = (S::CPU_HZ / self.bus.board_ref().display_push_hz().max(1)).max(1); }
+         let trace = self.has_observer("trace");
+         let mut n = 0u64;
+         let mut on = [true; 4];
+@@ -935,7 +938,7 @@ impl<S: Soc> Machine<S> {
+             if enabled && i != busy { if let Some(wake) = core.cycles_until_wake() { k = k.min(wake / self.quantum); } }
+         }
+         if let Some((at, _)) = self.script.events.get(self.script.pos) { k = k.min(at.saturating_sub(now).div_ceil(self.quantum)); }
+-        if self.web.is_some() { k = k.min(self.ws.push_interval.saturating_sub(now.wrapping_sub(self.ws.last_push_cycles)).div_ceil(self.quantum)); }
++        if self.web.is_some() || self.frame_stream { k = k.min(self.ws.push_interval.saturating_sub(now.wrapping_sub(self.ws.last_push_cycles)).div_ceil(self.quantum)); }
+         k.max(1)
+     }
+ 
+@@ -964,7 +967,7 @@ impl<S: Soc> Machine<S> {
+             // the console is drained when the scheduling counter crosses a 64Ki boundary
+             .min((0x1_0000 - (n & 0xffff)).div_ceil(q));
+         if let Some((at, _)) = self.script.events.get(self.script.pos) { k = k.min(at.saturating_sub(now).div_ceil(q)); }
+-        if self.web.is_some() { k = k.min(self.ws.push_interval.saturating_sub(now.wrapping_sub(self.ws.last_push_cycles)).div_ceil(q)); }
++        if self.web.is_some() || self.frame_stream { k = k.min(self.ws.push_interval.saturating_sub(now.wrapping_sub(self.ws.last_push_cycles)).div_ceil(q)); }
+         k.max(1)
+     }
+ 
+@@ -1237,7 +1240,7 @@ impl<S: Soc> Machine<S> {
+         // division; a due round re-derives it from the board before deciding, as before.
+         // EX168 s4: the per-round test is two loads and a compare; the re-derivation, the push and the
+         // pacing clock live out of line.
+-        if self.web.is_some() && self.bus.cycles().wrapping_sub(self.ws.last_push_cycles) >= self.ws.push_interval { self.web_push_due(); }
++        if (self.web.is_some() || self.frame_stream) && self.bus.cycles().wrapping_sub(self.ws.last_push_cycles) >= self.ws.push_interval { self.web_push_due(); }
+         if self.rt.enabled && self.bus.cycles().wrapping_sub(self.rt.last_check) >= 1 << 16 { self.rt_pace(); }
+         stopped
+     }
+diff --git a/esp-soc/src/machine/web.rs b/esp-soc/src/machine/web.rs
+index 55295f0..1c8730c 100644
+--- a/esp-soc/src/machine/web.rs
++++ b/esp-soc/src/machine/web.rs
+@@ -7,6 +7,57 @@ fn leds_json(leds: &[[u8; 3]]) -> String {
+     leds.iter().map(|c| format!("[{},{},{}]", c[0], c[1], c[2])).collect::<Vec<_>>().join(",")
+ }
+ 
++/// `ddmm.mmmm` plus hemisphere, the way NMEA wants a coordinate.
++fn nmea_coord(v: f64, lat: bool) -> (String, char) {
++    let dir = if lat { if v < 0.0 { 'S' } else { 'N' } } else if v < 0.0 { 'W' } else { 'E' };
++    let a = v.abs();
++    let deg = a.trunc();
++    let minutes = (a - deg) * 60.0;
++    let width = if lat { 2 } else { 3 };
++    (format!("{:0w$}{:07.4}", deg as i64, minutes, w = width), dir)
++}
++
++/// The Android host writes the phone's fix to files/m5gps.txt as "lat,lon".
++/// 0 = no SD attached, 1 = image formatted, 2 = card mounted, 3 = formatting/mount failed.
++pub static SD_STATE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
++
++fn phone_gps() -> Option<(f64, f64)> {
++    // The app drops `lat,lon` into its own files directory. The uid and the data root differ
++    // between devices (work profiles, some OEM ROMs), so probe every plausible location.
++    let mut candidates: Vec<String> = vec![
++        "/data/user/0/com.m5burner.app/files/m5gps.txt".into(),
++        "/data/data/com.m5burner.app/files/m5gps.txt".into(),
++    ];
++    if let Ok(entries) = std::fs::read_dir("/data/user") {
++        for entry in entries.flatten() {
++            let p = entry.path().join("com.m5burner.app/files/m5gps.txt");
++            candidates.push(p.display().to_string());
++        }
++    }
++    if let Ok(cwd) = std::env::current_dir() {
++        candidates.push(cwd.join("m5gps.txt").display().to_string());
++    }
++    let verbose = std::env::var_os("ESP32SIM_GPS_LOG").is_some();
++    for path in &candidates {
++        let Ok(text) = std::fs::read_to_string(path) else { continue };
++        let mut parts = text.trim().split(',');
++        let (Some(a), Some(b)) = (parts.next(), parts.next()) else { continue };
++        let (Ok(lat), Ok(lon)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) else { continue };
++        if lat.abs() <= 90.0 && lon.abs() <= 180.0 {
++            if verbose { eprintln!("[gps] phone fix from {path}: {lat},{lon}"); }
++            return Some((lat, lon));
++        }
++    }
++    if verbose { eprintln!("[gps] no m5gps.txt in {} candidates, using fallback", candidates.len()); }
++    None
++}
++
++/// NMEA 0183 sentence with its XOR checksum, for the CAP's GPS UART.
++fn nmea(body: &str) -> String {
++    let sum = body.bytes().fold(0u8, |a, b| a ^ b);
++    format!("${}*{:02X}", body, sum)
++}
++
+ fn display_message(width: u32, height: u32, pixels: &[u16]) -> Vec<u8> {
+     let mut message = Vec::with_capacity(5 + pixels.len() * 2);
+     message.extend_from_slice(&[1, width as u8, (width >> 8) as u8, height as u8, (height >> 8) as u8]);
+@@ -25,6 +76,178 @@ impl<S: Soc> Machine<S> {
+     // ------------------------------------------------------------------ web UI
+     /// Send display / audio / ring updates to the browser (called ~50x per emulated second).
+     pub(super) fn web_push(&mut self) {
++        // ---- raw frame stream to the host app: 240x135 RGB565 big-endian on stdout ----
++        {
++            use std::sync::atomic::{AtomicU64, Ordering};
++            static STREAMED: AtomicU64 = AtomicU64::new(u64::MAX);
++            if std::env::var_os("ESP32SIM_NO_FRAMES").is_none() {
++                let board = self.bus.board_ref();
++                let ver = board.display_version();
++                if STREAMED.load(Ordering::Relaxed) != ver {
++                    if let Some((w, h, mut px, _)) = board.display() {
++                        if w == 240 && h == 135 && px.len() == 240 * 135 {
++                            STREAMED.store(ver, Ordering::Relaxed);
++                            let mut buf = Vec::with_capacity(px.len() * 2);
++                            buf.extend(px.iter().flat_map(|p| p.to_le_bytes()));
++                            use std::io::Write;
++                            let out = std::io::stdout();
++                            let mut lock = out.lock();
++                            let _ = lock.write_all(&buf);
++                            let _ = lock.flush();
++                        }
++                    }
++                }
++            }
++        }
++        // ---- host keyboard lines over stdin: "key <name> [ms]" / "key-edge <name> 0|1" ----
++        {
++            use std::sync::{Mutex, OnceLock};
++            static INBOX: OnceLock<&'static Mutex<Vec<String>>> = OnceLock::new();
++            let inbox: &'static Mutex<Vec<String>> = *INBOX.get_or_init(|| {
++                let queue: &'static Mutex<Vec<String>> = Box::leak(Box::new(Mutex::new(Vec::new())));
++                std::thread::spawn(move || {
++                    // The native Android host app speaks binary: two bytes per key event,
++                    // [scan code, down]. Plain text lines ("key-edge <name> 0|1") still work
++                    // when ESP32SIM_TEXT_KEYS is set.
++                    const ROWS: [[&str; 14]; 4] = [
++                        ["`", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "del"],
++                        ["tab", "q", "w", "e", "r", "t", "y", "u", "i", "o", "p", "[", "]", "\\"],
++                        ["fn", "shift", "a", "s", "d", "f", "g", "h", "j", "k", "l", ";", "'", "enter"],
++                        ["ctrl", "opt", "alt", "z", "x", "c", "v", "b", "n", "m", ",", ".", "/", "space"],
++                    ];
++                    let text = std::env::var_os("ESP32SIM_TEXT_KEYS").is_some();
++                    use std::io::Read;
++                    let stdin = std::io::stdin();
++                    let mut input = stdin.lock();
++                    let mut line = Vec::new();
++                    loop {
++                        let mut b = [0u8; 1];
++                        if input.read_exact(&mut b).is_err() { break; }
++                        if text || b[0] == b'\n' {
++                            if b[0] == b'\n' {
++                                if !line.is_empty() {
++                                    queue.lock().unwrap().push(String::from_utf8_lossy(&line).to_string());
++                                    line.clear();
++                                }
++                            } else {
++                                line.push(b[0]);
++                            }
++                            continue;
++                        }
++                        let mut d = [0u8; 1];
++                        if input.read_exact(&mut d).is_err() { break; }
++                        let code = b[0] as u32;
++                        if code == 0 { continue; }
++                        let group = (code - 1) / 10;
++                        let rem = (code - 1) % 10;
++                        let row = (rem % 4) as usize;
++                        let col = (group * 2 + rem / 4) as usize;
++                        if let Some(name) = ROWS.get(row).and_then(|r| r.get(col)) {
++                            queue.lock().unwrap().push(format!("key-edge {} {}", name, if d[0] == 0 { 0 } else { 1 }));
++                        }
++                    }
++                });
++                queue
++            });
++            let lines: Vec<String> = {
++                let mut guard = inbox.lock().unwrap();
++                std::mem::take(&mut *guard)
++            };
++            for line in lines.iter().rev() {
++                let parts: Vec<&str> = line.split_whitespace().collect();
++                if parts.len() >= 2 && (parts[0] == "key" || parts[0] == "key-edge") {
++                    let _ = self.bus.board_command(parts[0], &parts[1..]);
++                }
++            }
++        }
++        // ---- audio: mono i16 PCM into a FIFO the host app drains and plays ----
++        {
++            use std::io::Write;
++            use std::os::unix::fs::OpenOptionsExt;
++            use std::sync::Mutex;
++            static SINK: Mutex<Option<(std::fs::File, usize)>> = Mutex::new(None);
++            // 音频必须按“墙上时钟”流出，否则模拟器跑得比实况快时（本机约 4x），
++            // FIFO 会被灌满，App 一直在播 ~1.4 秒之前的声音。
++            static CLOCK: Mutex<Option<(std::time::Instant, usize)>> = Mutex::new(None);
++            if self.frame_stream && std::env::var_os("ESP32SIM_NO_AUDIO").is_none() {
++                if let Some(path) = std::env::var_os("ESP32SIM_AUDIO_OUT") {
++                    let (pcm, rate) = self.bus.audio();
++                    if rate > 0 && !pcm.is_empty() {
++                        let mut g = SINK.lock().unwrap();
++                        if g.is_none() {
++                            // O_NONBLOCK keeps a missing reader from wedging the emulator thread.
++                            let opened = std::fs::OpenOptions::new()
++                                .write(true).create(true).custom_flags(0x800)
++                                .open(&path).ok();
++                            if let Some(f) = opened {
++                                g.replace((f, 0));
++                            }
++                        }
++                        if let Some((f, sent)) = g.as_mut() {
++                            if *sent == 0 {
++                                let _ = f.write_all(&rate.to_le_bytes());
++                            }
++                            // 领先墙钟超过 ~80ms 就等一等，让模拟器跟着实时走。
++                            {
++                                let mut c = CLOCK.lock().unwrap();
++                                let now = std::time::Instant::now();
++                                let anchor = *c.get_or_insert((now, *sent));
++                                let elapsed = now.duration_since(anchor.0).as_secs_f64();
++                                let allowed = anchor.1 as f64 + elapsed * rate as f64;
++                                let lead = *sent as f64 - allowed as f64;
++                                let slack = rate as f64 / 12.0; // ~83ms
++                                if lead > slack {
++                                    let wait_ms = ((lead - slack) / rate as f64 * 1000.0).min(60.0);
++                                    if wait_ms >= 1.0 {
++                                        std::thread::sleep(std::time::Duration::from_millis(wait_ms as u64));
++                                    }
++                                }
++                            }
++                            if pcm.len() > *sent {
++                                let mut buf = Vec::with_capacity((pcm.len() - *sent) * 2);
++                                for s in &pcm[*sent..] { buf.extend_from_slice(&s.to_le_bytes()); }
++                                let _ = f.write_all(&buf);
++                                *sent = pcm.len();
++                            }
++                            let _ = f.flush();
++                        }
++                    }
++                }
++            }
++        }
++        // ---- GPS: one NMEA sentence per emulated second, so a UART CAP reports a fix ----
++        {
++            use std::sync::atomic::{AtomicU64, Ordering};
++            static TICK: AtomicU64 = AtomicU64::new(u64::MAX);
++            if self.frame_stream && std::env::var_os("ESP32SIM_NO_GPS").is_none()
++                && self.bus.board_ref().accepts_command("cap-gps") {
++                let sec = self.bus.cycles() / S::CPU_HZ;
++                if TICK.load(Ordering::Relaxed) != sec {
++                    TICK.store(sec, Ordering::Relaxed);
++                    let t = sec % 86400;
++                    let (h, m, s) = (t / 3600, (t / 60) % 60, t % 60);
++                    use std::sync::Mutex;
++                    static LAST_FIX: Mutex<Option<(f64, f64)>> = Mutex::new(None);
++                    let (lat, lon) = match phone_gps() {
++                        Some(fix) => { *LAST_FIX.lock().unwrap() = Some(fix); fix }
++                        None => LAST_FIX.lock().unwrap().unwrap_or((29.5250, 106.5660)),
++                    };
++                    let (lat_s, lat_d) = nmea_coord(lat, true);
++                    let (lon_s, lon_d) = nmea_coord(lon, false);
++                    let sentence = if sec % 2 == 0 {
++                        nmea(&format!("GPGGA,{:02}{:02}{:02}.00,{},{},{},{},1,10,0.9,260.0,M,46.9,M,,",
++                                      h, m, s, lat_s, lat_d, lon_s, lon_d))
++                    } else {
++                        nmea(&format!("GPRMC,{:02}{:02}{:02}.00,A,{},{},{},{},000.5,084.4,{:02}{:02}22,003.1,W,A",
++                                      h, m, s, lat_s, lat_d, lon_s, lon_d, 1, 12))
++                    };
++                    let ok = self.bus.board_command("cap-gps", &[&sentence]);
++                    if std::env::var_os("ESP32SIM_GPS_LOG").is_some() {
++                        eprintln!("[gps] ok={} {}", ok, sentence);
++                    }
++                }
++            }
++        }
+         if self.rt.log {
+             let now = std::time::Instant::now();
+             let (i0, i1) = (self.cores[0].insn_count(), self.cores.get(1).map_or(0, |c| c.insn_count()));
+diff --git a/esp32s3/src/board/cardputer_adv.rs b/esp32s3/src/board/cardputer_adv.rs
+index 974b675..996dff1 100644
+--- a/esp32s3/src/board/cardputer_adv.rs
++++ b/esp32s3/src/board/cardputer_adv.rs
+@@ -79,6 +79,13 @@ pub struct CardputerAdv {
+     cap: Option<Box<Cap>>,
+     sd_cs_low: bool,
+     key_int_high: bool,
++    /// TCA8418 coordinates of the keys the host currently holds down, also used by the
++    /// 74HC138 matrix model when an image was built for the original Cardputer.
++    pressed: Vec<(u8, u8)>,
++    /// Last 74HC138 row select seen on A0/A1/A2 (GPIO8/9/11).
++    matrix_sel: u8,
++    dbg_mask: u64,
++    dbg_count: u32,
+     soft: SoftI2c,
+     soft_acks: u64,
+     sda_drive: Option<bool>,
+@@ -99,7 +106,7 @@ impl CardputerAdv {
+         let codec = Es8311::new();
+         let soft_codec = codec.i2c_port();
+         Self { display: cardputer_lcd(), gpio_backlight: None,
+-               keyboard: Default::default(), key_up: Vec::new(), key_int_high: true,
++               keyboard: Default::default(), key_up: Vec::new(), key_int_high: true, pressed: Vec::new(), matrix_sel: 0, dbg_mask: 0, dbg_count: 0,
+                imu: Rc::new(RefCell::new(Bmi270::new(motion.clone(), CPU_HZ))), motion,
+                codec, soft_codec, sd: None, cap: None, sd_cs_low: false,
+                soft: SoftI2c::idle(), soft_acks: 0, sda_drive: Some(true), scl_drive: Some(true),
+@@ -137,7 +144,7 @@ impl CardputerAdv {
+                     _ => return if matches!(op, SoftOp::Read(_)) { 0xff } else { 0 },
+                 };
+                 match op {
+-                    SoftOp::Start(_, read) => { self.soft_acks += 1; dev.start(read) as u8 }
++                    SoftOp::Start(a, read) => { self.soft_acks += 1; if std::env::var_os("ESP32SIM_SOFT_LOG").is_some() { eprintln!("[soft] start {:#04x} read={} ack={}", a, read, dev.start(read)); self.soft_acks += 0; return dev.start(read) as u8; } dev.start(read) as u8 }
+                     SoftOp::Write(_, byte) => dev.write(byte) as u8,
+                     SoftOp::Read(_) => dev.read(),
+                     SoftOp::Stop(_) => { dev.stop(); 0 }
+@@ -167,12 +174,43 @@ impl BoardModel for CardputerAdv {
+     fn named_pin(&self, name: &str) -> Option<u8> { matches!(name, "btn" | "g0").then_some(BUTTON) }
+     fn input_levels(&self) -> Vec<(u8, bool)> {
+         let mut levels = vec![(SDA, !self.soft.pull_low), (SCL, true), (KEY_INT, self.key_int_high)];
+-        if let Some(cap) = &self.cap { levels.extend(cap.levels(self.cycle)); }
++        if std::env::var_os("ESP32SIM_BUTTON_HELD").is_some() { levels.push((BUTTON, false)); }
++        // The original Cardputer keyboard is an 8x7 matrix behind a 74HC138: three select
++        // lines (GPIO8/9/11) pick one of eight rows, seven column lines read back. A firmware
++        // built for that variant never touches the TCA8418, so mirror the held keys here too.
++        // Column index i carries TCA8418 row i; the selected 74HC138 row is the TCA8418 column.
++        const MATRIX_COLS: [u8; 7] = [13, 15, 3, 4, 5, 6, 7];
++        if !self.pressed.is_empty() {
++            for (i, pin) in MATRIX_COLS.iter().enumerate() {
++                let down = self.pressed.iter().any(|&(row, _)| usize::from(row) == i);
++                levels.push((*pin, !down));
++            }
++        }
++        if let Some(cap) = &self.cap { if std::env::var_os("ESP32SIM_CAP_LEVELS").is_some() { levels.extend(cap.levels(self.cycle)); } }
+         levels
+     }
+     fn observes_gpio_pads(&self) -> bool { true }
+     fn gpio_waveform_at(&mut self, cycle: VirtualCycle, routes: PinRoutes<'_>) {
+         self.cycle = cycle;
++        {
++            let bit = |pin: u8| routes.software_pad_output(pin).unwrap_or(true);
++            let sel = u8::from(bit(8)) | (u8::from(bit(9)) << 1) | (u8::from(bit(11)) << 2);
++            if sel != self.matrix_sel && std::env::var_os("ESP32SIM_GPIO_LOG").is_some() && self.dbg_count < 80 {
++                eprintln!("[matrix] sel {sel} from G8={} G9={} G11={}", bit(8), bit(9), bit(11));
++            }
++            self.matrix_sel = sel;
++        }
++        if self.dbg_count < 60 && std::env::var_os("ESP32SIM_GPIO_LOG").is_some() {
++            let mut mask = 0u64;
++            for pin in 0u8..48 {
++                if routes.software_pad_output(pin).is_some() { mask |= 1 << pin; }
++            }
++            if mask != self.dbg_mask {
++                self.dbg_mask = mask;
++                self.dbg_count += 1;
++                eprintln!("[gpio] driven {mask:#014x} at {cycle}");
++            }
++        }
+         let (mut enabled, mut output) = (0, 0);
+         for pin in [SDA, SCL] {
+             if let Some(high) = routes.software_pad_output(pin) {
+@@ -212,7 +250,10 @@ impl BoardModel for CardputerAdv {
+     fn rmt_output_at(&mut self, pin: u8, output: esp_soc::board::RmtOutput<'_>) {
+         if pin == IR { self.ir_envelope.observe_rmt(output); }
+     }
+-    fn uses_uart_pins(&self) -> bool { self.cap.as_ref().is_some_and(|cap| cap.uses_uart()) }
++    fn uses_uart_pins(&self) -> bool { std::env::var_os("ESP32SIM_UART_LOG").is_some() || self.cap.as_ref().is_some_and(|cap| cap.uses_uart()) }
++    fn uart_tx(&mut self, _cycle: VirtualCycle, _route: esp_soc::uart::UartRoute, byte: u8) {
++        if std::env::var_os("ESP32SIM_UART_LOG").is_some() { eprint!("{}", byte as char); }
++    }
+     fn uart_rx(&mut self, cycle: VirtualCycle) -> Vec<esp_soc::uart::UartInput> {
+         self.cap.as_mut().map_or_else(Vec::new, |cap| cap.uart_rx(cycle))
+     }
+@@ -250,7 +291,7 @@ impl BoardModel for CardputerAdv {
+         Some(self.codec.i2s_codecs(1, 0, 41, 43, 42, 46))
+     }
+     // M5Unified 0.3.0 Power_Class.inl doubles the calibrated ADC1 GPIO10 voltage.
+-    fn default_analog_inputs(&self) -> &'static [(u8, f32)] { &[(10, 1.85)] }
++    fn default_analog_inputs(&self) -> &'static [(u8, f32)] { &[(10, 2.10)] }
+     fn set_imu_motion(&mut self, mode: u32) -> bool { self.motion.mode.store(mode, Ordering::Relaxed); true }
+     fn imu_motion(&self) -> u32 { self.motion.mode.load(Ordering::Relaxed) }
+     fn next_deadline(&self) -> Option<VirtualCycle> {
+@@ -302,10 +343,13 @@ impl BoardModel for CardputerAdv {
+             return true;
+         }
+         if verb == "key-edge" {
++            if std::env::var_os("ESP32SIM_KEY_DEBUG").is_some() { eprintln!("[keydbg] board_command key-edge {:?}", args); }
+             let [name, state] = args else { return false; };
+             let Some((row, col)) = Self::key_position(name) else { return false; };
+             let down = match *state { "1" => true, "0" => false, _ => return false };
+             self.key_up.retain(|&(r, c, _)| (r, c) != (row, col));
++            self.pressed.retain(|&(r, c)| (r, c) != (row, col));
++            if down { self.pressed.push((row, col)); }
+             self.keyboard.borrow_mut().key(row, col, down);
+             return true;
+         }
+diff --git a/esp32s3/src/board/cardputer_adv_cap.rs b/esp32s3/src/board/cardputer_adv_cap.rs
+index 760337d..007f17e 100644
+--- a/esp32s3/src/board/cardputer_adv_cap.rs
++++ b/esp32s3/src/board/cardputer_adv_cap.rs
+@@ -210,6 +210,9 @@ impl Cap {
+         if !self.active() || sel.count_ones() != 1 || pins.cs & self.wiring.other_selects != 0 { return Some(rx); }
+         let clocked = tx.len().max(rx_len);
+         self.spi_bytes += clocked as u64;
++        if std::env::var_os("ESP32SIM_CAP_LOG").is_some() && self.spi_bytes < 4_000_000 {
++            eprintln!("[cap] now={} cs={:#x} tx={:02x?} rxlen={}", now, pins.cs, &tx[..tx.len().min(12)], rx_len);
++        }
+         for i in 0..clocked {
+             let input = if pins.mosi & (1 << self.wiring.spi_mosi) != 0 { tx.get(i).copied().unwrap_or(0xff) } else { 0xff };
+             let out = if sel == 1 << NFC_CS {
+diff --git a/esp32s3/src/board/spi_lcd.rs b/esp32s3/src/board/spi_lcd.rs
+index cf57d1e..c1e40ca 100644
+--- a/esp32s3/src/board/spi_lcd.rs
++++ b/esp32s3/src/board/spi_lcd.rs
+@@ -11,6 +11,7 @@ pub(super) struct LcdPins {
+ pub(super) struct SpiLcd {
+     pins: LcdPins,
+     id: [u8; 3],
++    rddid: [u8; 4],
+     pub(super) lcd: DcsPanel,
+     lcd_gpio: SpiBitBang,
+     lcd_cmd: u8,
+@@ -30,7 +31,7 @@ pub(super) struct SpiLcd {
+ 
+ impl SpiLcd {
+     pub fn new(pins: LcdPins, lcd: DcsPanel, id: [u8; 3]) -> Self {
+-        Self { pins, id, lcd, lcd_gpio: SpiBitBang::new(pins.clk, pins.data, pins.cs),
++        Self { pins, id, rddid: [0x00, id[0], id[1], id[2]], lcd, lcd_gpio: SpiBitBang::new(pins.clk, pins.data, pins.cs),
+             lcd_cmd: 0, lcd_read_bit: 0, lcd_reset: false, lcd_selected: false, lcd_clk: false,
+             lcd_bl: false, lcd_version: 0, lcd_gpio_reads: 0, lcd_spi_bytes: 0,
+             lcd_spi2_bytes: 0, lcd_drive: None, edges: Vec::new(), released: 0 }
+@@ -70,6 +71,7 @@ impl SpiLcd {
+     fn lcd_byte(&mut self, byte: u8) {
+         if self.lcd_reset { return; }
+         if !self.lcd.dc { self.lcd_cmd = byte; self.lcd_read_bit = 0; self.lcd_version += 1; }
++        if std::env::var_os("ESP32SIM_SPI_LOG").is_some() && !self.lcd.dc { eprintln!("[spi] cmd {:#04x}", byte); }
+         self.lcd.byte(byte);
+     }
+ 
+@@ -131,6 +133,7 @@ impl SpiLcd {
+                 *byte = *self.lcd_id().get(self.lcd_read_bit / 8).unwrap_or(&0);
+                 self.lcd_read_bit = self.lcd_read_bit.saturating_add(8);
+             }
++            if std::env::var_os("ESP32SIM_SPI_LOG").is_some() { eprintln!("[spi] rx {:02x?} cmd={:#04x}", rx, self.lcd_cmd); }
+         } else if pins.mosi & (1 << self.pins.data) != 0 {
+             if host == 2 { self.lcd_spi2_bytes += tx.len() as u64; }
+             else { self.lcd_spi_bytes += tx.len() as u64; }
+diff --git a/esp32s3/src/bus/dma.rs b/esp32s3/src/bus/dma.rs
+index bab8542..290e7d6 100644
+--- a/esp32s3/src/bus/dma.rs
++++ b/esp32s3/src/bus/dma.rs
+@@ -511,7 +511,9 @@ impl SocBus {
+             let gain = if routes.matrix_output(codecs.bck as usize, bck as u32)
+                 && routes.matrix_output(codecs.ws as usize, ws as u32)
+                 && routes.matrix_output(codecs.dout as usize, if which == 0 { 25 } else { 30 }) { codecs.speaker_gain } else { 0.0 };
+-            if gain == 0.0 { samples.fill(0); }
++            // A codec whose register handshake this firmware never completes still receives real
++            // PCM; ESP32SIM_AUDIO_RAW keeps it instead of muting the buffer.
++            if gain == 0.0 && std::env::var_os("ESP32SIM_AUDIO_RAW").is_none() { samples.fill(0); }
+             else if gain != 1.0 { for sample in &mut samples { *sample = (f32::from(*sample) * gain).round() as i16; } }
+         }
+         if let Some(pin) = self.board.i2s_buzzer_pin().filter(|_| !self.board.i2s_buzzer_packed_stereo()) {

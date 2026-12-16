@@ -70,7 +70,7 @@ sd_attach / gpio_set_input / gpio_state / uart_input / en_held / cosim_* / ble_*
 （上游 MIT 项目 esp32sim 的 fork）上的本地改动，共 12 个文件、+575 / −26 行：
 
 - `cli/src/lib.rs`：裸 `.bin` 位置参数 → 手机 App 模式；裸 app 镜像自动补 bootloader + 分区表（`s3_boot.bin`）；空白 FAT32 虚拟 SD 镜像生成
-- `esp-soc/src/machine/web.rs`：帧流输出（stdout，240×135 RGB565）、键盘输入（stdin 二进制事件）、GPS 取手机定位文件 `m5gps.txt`、SD 挂载状态
+- `esp-soc/src/machine/web.rs`：帧流输出（stdout，240×135 RGB565）、键盘输入（stdin 二进制事件），GPS 取手机定位文件 `m5gps.txt`，SD 挂载状态
 - `esp32s3/src/board/cardputer_adv.rs` 等：键盘/矩阵兼容、软 I2C、UART 日志等板级细节
 
 应用方式（补丁基于 `505246c`）：
